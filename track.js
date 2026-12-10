@@ -1,7 +1,12 @@
 window.RR_API = 'https://ghjqqz-gary-d1g24ywqt5096ad9c.service.tcloudbase.com/rr26api';
 // 访客身份 + 访问记录
+// 后端不可用时事件/反馈先存 localStorage，收到成功响应才清除，恢复后自动补传
 (function () {
   const KEY = 'rr26_user', VKEY = 'rr26_vid';
+  const PKEY = 'rr26_pending', FKEY = 'rr26_pending_fb';
+  const EP_TRACK = RR_API;
+  const EP_FEEDBACK = RR_API;
+  const MAX_PENDING = 500;
   const ROLES = ['品牌方', '代理商 / 服务商', '代运营', '其他'];
   const INDS = ['个护', '家清', '亲子', '其他'];
 
@@ -10,16 +15,85 @@ window.RR_API = 'https://ghjqqz-gary-d1g24ywqt5096ad9c.service.tcloudbase.com/rr
   let user = null;
   try { user = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) {}
 
-  let queue = [];
-  let timer = null;
-  function flush(beacon) {
-    if (!user || !queue.length) return;
-    const body = JSON.stringify({ action: 'track', vid, user, events: queue.splice(0, 30) });
-    if (beacon && navigator.sendBeacon) navigator.sendBeacon(RR_API, new Blob([body], { type: 'text/plain' }));
-    else fetch(RR_API, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body, keepalive: true }).catch(() => {});
+  function loadArr(key) {
+    try { const v = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
   }
+  const eid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  // 合并写入：按 eid 去重，不覆盖其它标签页新加的记录
+  function saveArr(key, arr) {
+    try {
+      const seen = new Set(), out = [];
+      for (const it of loadArr(key).concat(arr)) {
+        const k = (it && it.eid) || JSON.stringify(it);
+        if (!seen.has(k)) { seen.add(k); out.push(it); }
+      }
+      localStorage.setItem(key, JSON.stringify(out.slice(-MAX_PENDING)));
+    } catch (e) {}
+  }
+  // 按 eid 精确移除已确认送达的，不碰其它标签页新加的
+  function dropArr(key, ids) {
+    try {
+      const gone = new Set(ids);
+      localStorage.setItem(key, JSON.stringify(loadArr(key).filter(x => !gone.has(x.eid))));
+    } catch (e) {}
+  }
+
+  // 打开页面就载入上次没发出去的
+  let queue = loadArr(PKEY);
+  let fbQueue = loadArr(FKEY);
+  let timer = null, flushing = false, backoff = 2000;
+
+  async function post(url, payload) {
+    const r = await fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify(payload), keepalive: true
+    });
+    if (!r.ok) throw new Error('http ' + r.status);
+    let d = null;
+    try { d = await r.json(); } catch (e) {}
+    if (d && (d.code || d.error || d.ok === false)) throw new Error(d.code || d.error || 'api error');
+    return true;
+  }
+
+  function retry() {
+    clearTimeout(timer);
+    const wait = Math.min(backoff, 60000);
+    backoff = Math.min(backoff * 2, 60000);
+    timer = setTimeout(flush, wait);
+  }
+
+  async function flushFb() {
+    while (fbQueue.length) {
+      const item = fbQueue[0];
+      await post(EP_FEEDBACK, Object.assign({ action: 'feedback' }, item));
+      fbQueue.shift();
+      dropArr(FKEY, [item.eid]);
+    }
+  }
+
+  async function flush() {
+    if (!user || flushing || (!queue.length && !fbQueue.length)) return;
+    flushing = true;
+    try {
+      if (queue.length) {
+        const batch = queue.slice(0, 30);
+        await post(EP_TRACK, { action: 'track', vid, user, events: batch });
+        queue = queue.slice(batch.length);
+        dropArr(PKEY, batch.map(x => x.eid));
+      }
+      await flushFb();
+      backoff = 2000;
+      if (queue.length || fbQueue.length) setTimeout(flush, 0);
+    } catch (e) {
+      retry(); // 失败保留队列，2s 起指数退避，最长 60s
+    } finally {
+      flushing = false;
+    }
+  }
+
   function track(t, data) {
-    queue.push(Object.assign({ t, page: location.hash || '#/' }, data || {}));
+    queue.push(Object.assign({ eid: eid(), t, at: Date.now(), page: location.hash || '#/' }, data || {}));
+    saveArr(PKEY, queue); // 先落盘再发，中途断网/关页面都不丢
     clearTimeout(timer);
     timer = setTimeout(flush, 1500);
   }
@@ -45,8 +119,15 @@ window.RR_API = 'https://ghjqqz-gary-d1g24ywqt5096ad9c.service.tcloudbase.com/rr
     qTimer = setTimeout(() => { if (q !== lastQ) { lastQ = q; track('search', { q, hits }); } }, 1200);
   }
 
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { ruleClose(); flush(true); } });
-  window.addEventListener('pagehide', () => { ruleClose(); flush(true); });
+  // 页面切走/关闭只落盘、不用 sendBeacon：beacon 拿不到响应，无法确认是否送达，
+  // 留着等下次打开补传才不会重复入库
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { ruleClose(); saveArr(PKEY, queue); saveArr(FKEY, fbQueue); }
+  });
+  window.addEventListener('pagehide', () => {
+    ruleClose(); saveArr(PKEY, queue); saveArr(FKEY, fbQueue);
+  });
+  window.addEventListener('online', () => { backoff = 2000; clearTimeout(timer); timer = setTimeout(flush, 500); });
 
   // ---------- 身份表单 ----------
   function opts(list, name, ph) {
@@ -161,24 +242,20 @@ window.RR_API = 'https://ghjqqz-gary-d1g24ywqt5096ad9c.service.tcloudbase.com/rr
     el.querySelector('.idf-cancel').onclick = close;
     el.addEventListener('click', e => { if (e.target === el) close(); });
     setTimeout(() => f.text.focus(), 50);
-    f.onsubmit = async e => {
+    f.onsubmit = e => {
       e.preventDefault();
       const text = f.text.value.trim();
       if (!text) { el.querySelector('.idf-err').hidden = false; return; }
-      const btn = f.querySelector('.idf-btn'); btn.disabled = true; btn.textContent = '提交中…';
-      try {
-        const r = await fetch(RR_API, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ action: 'feedback',
-          vid, user, text, contact: f.contact.value.trim(),
-          type: (f.querySelector('input[name="type"]:checked') || {}).value || '其他',
-          rule: rule ? rule.id : null, page: location.hash || '#/'
-        }) });
-        if (!r.ok) throw new Error();
-        f.innerHTML = '<div class="fb-done"><b>✓</b><h2>收到，谢谢你的反馈</h2><p class="idf-sub">我们会尽快核实并更新内容。</p><button type="button" class="idf-btn">好的</button></div>';
-        f.querySelector('.idf-btn').onclick = close;
-      } catch (err) {
-        btn.disabled = false; btn.textContent = '提交反馈';
-        const er = el.querySelector('.idf-err'); er.textContent = '提交失败，请稍后再试'; er.hidden = false;
-      }
+      fbQueue.push({
+        eid: eid(), vid, user, text, contact: f.contact.value.trim(), at: Date.now(),
+        type: (f.querySelector('input[name="type"]:checked') || {}).value || '其他',
+        rule: rule ? rule.id : null, page: location.hash || '#/'
+      });
+      saveArr(FKEY, fbQueue);
+      clearTimeout(timer);
+      timer = setTimeout(flush, 0); // 立即尝试；不通就留在队列里自动补交
+      f.innerHTML = '<div class="fb-done"><b>✓</b><h2>已记录，谢谢你的反馈</h2><p class="idf-sub">网络不通时会暂存在本机，联网后自动提交。</p><button type="button" class="idf-btn">好的</button></div>';
+      f.querySelector('.idf-btn').onclick = close;
     };
   }
   window.openFeedback = showFeedback;
@@ -195,4 +272,5 @@ window.RR_API = 'https://ghjqqz-gary-d1g24ywqt5096ad9c.service.tcloudbase.com/rr
 
   if (user) { renderBadge(); track('view', {}); }
   else showForm(false);
+  if (navigator.onLine !== false) setTimeout(flush, 300); // 启动即尝试补传上次遗留
 })();
